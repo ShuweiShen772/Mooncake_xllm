@@ -169,7 +169,9 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
         uint32_t node_index, uint64_t real_offset, uint64_t requested_size);
 
     // Returns the actual region size consumed by allocate(size), or zero when
-    // the request cannot be represented by this allocator.
+    // the request cannot be represented by an allocator with this capacity.
+    [[nodiscard]] static uint64_t normalizedAllocationSize(size_t capacity,
+                                                           size_t size);
     [[nodiscard]] uint64_t normalizedAllocationSize(size_t size) const;
 
     // Returns a mutex-free atomic upper-bound hint for the largest allocatable

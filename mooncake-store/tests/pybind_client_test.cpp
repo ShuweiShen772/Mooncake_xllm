@@ -1766,6 +1766,46 @@ TEST_F(RealClientTest, TestOwnedReadsAndWritesFitEachChunk) {
             EXPECT_EQ(dest.substr(kBytes), second);
         }
     }
+    // Non-grouped writes allocate one staging entry per object. The
+    // offset allocator rounds each 340 KiB request up to 352 KiB, so three
+    // objects consume 1.03125 MiB even though their raw bytes are 1020 KiB.
+    // The client must split the wave before the third allocation.
+    constexpr size_t kRoundedBytes = 340 * 1024;
+    std::vector<std::string> rounded(3, std::string(kRoundedBytes, 'r'));
+    std::string rounded_dest(3 * kRoundedBytes, '0');
+    for (auto& buffer : rounded) {
+        ASSERT_EQ(py_client_->register_buffer(buffer.data(), buffer.size()), 0);
+    }
+    ASSERT_EQ(
+        py_client_->register_buffer(rounded_dest.data(), rounded_dest.size()),
+        0);
+    const std::vector<std::string> rounded_keys{"rounding-0", "rounding-1",
+                                                "rounding-2"};
+    const std::vector<std::vector<void*>> rounded_inputs{
+        {rounded[0].data()}, {rounded[1].data()}, {rounded[2].data()}};
+    const std::vector<std::vector<size_t>> rounded_sizes{
+        {kRoundedBytes}, {kRoundedBytes}, {kRoundedBytes}};
+    ReplicateConfig rounded_config;
+    rounded_config.prefer_alloc_in_same_node = false;
+    ASSERT_EQ(py_client_->batch_put_from_multi_buffers(
+                  rounded_keys, rounded_inputs, rounded_sizes, rounded_config),
+              std::vector<int>(3, 0));
+    const std::vector<std::vector<void*>> rounded_destinations{
+        {rounded_dest.data()},
+        {rounded_dest.data() + kRoundedBytes},
+        {rounded_dest.data() + 2 * kRoundedBytes}};
+    const std::vector<std::vector<size_t>> rounded_read_sizes{
+        {kRoundedBytes}, {kRoundedBytes}, {kRoundedBytes}};
+    ASSERT_EQ(
+        py_client_->batch_get_into_multi_buffers(
+            rounded_keys, rounded_destinations, rounded_read_sizes, false),
+        std::vector<int>(3, kRoundedBytes));
+    for (size_t i = 0; i < rounded.size(); ++i) {
+        EXPECT_EQ(rounded_dest.substr(i * kRoundedBytes, kRoundedBytes),
+                  rounded[i]);
+        ASSERT_EQ(py_client_->unregister_buffer(rounded[i].data()), 0);
+    }
+    ASSERT_EQ(py_client_->unregister_buffer(rounded_dest.data()), 0);
     for (auto* buffer : {&dest, &oversized, &second, &first}) {
         ASSERT_EQ(py_client_->unregister_buffer(buffer->data()), 0);
     }

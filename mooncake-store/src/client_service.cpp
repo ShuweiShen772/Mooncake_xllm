@@ -43,6 +43,7 @@
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "types.h"
 #include "client_buffer.h"
+#include "offset_allocator/offset_allocator.h"
 #include "common/network.h"
 #include "config/client_host_identity_config.h"
 #include "config/client_object_checksum_config.h"
@@ -479,6 +480,17 @@ FinalizeDecision DetermineFinalizeDecision(
 
 namespace {
 
+size_t StagingAllocationSize(size_t capacity, size_t bytes) {
+    return static_cast<size_t>(
+        offset_allocator::OffsetAllocator::normalizedAllocationSize(capacity,
+                                                                    bytes));
+}
+
+size_t StagingAllocationSize(size_t capacity,
+                             const std::vector<Slice>& slices) {
+    return StagingAllocationSize(capacity, CalculateSliceSize(slices));
+}
+
 // Share byte budgeting and staging lifetime between grouped GET and PUT.
 // Keep the non-staged fast path asynchronous and submit those groups intact.
 template <typename Group, typename Deadline, typename Consume>
@@ -494,20 +506,26 @@ void SubmitStoreGroup(TransferSubmitter& submitter, Group& group,
         return;
     }
     for (size_t begin = 0; begin < group.replicas.size();) {
-        if (CalculateSliceSize(group.slices[begin]) > *capacity) {
+        if (StagingAllocationSize(*capacity, group.slices[begin]) == 0 ||
+            StagingAllocationSize(*capacity, group.slices[begin]) > *capacity) {
             consume(begin, begin + 1, std::nullopt, ErrorCode::BUFFER_OVERFLOW);
             ++begin;
             continue;
         }
         size_t end = begin;
-        size_t available = *capacity;
+        size_t raw_bytes = 0;
         auto deadline = std::chrono::steady_clock::time_point::max();
         std::vector<Replica::Descriptor> replicas;
         std::vector<std::vector<Slice>> slices;
         for (; end < group.replicas.size(); ++end) {
-            const size_t size = CalculateSliceSize(group.slices[end]);
-            if (size > available) break;
-            available -= size;
+            const size_t object_bytes = CalculateSliceSize(group.slices[end]);
+            if (object_bytes > std::numeric_limits<size_t>::max() - raw_bytes)
+                break;
+            const size_t candidate_bytes = raw_bytes + object_bytes;
+            const size_t staged_size =
+                StagingAllocationSize(*capacity, candidate_bytes);
+            if (staged_size == 0 || staged_size > *capacity) break;
+            raw_bytes = candidate_bytes;
             deadline = std::min(deadline, deadline_for(end));
             replicas.push_back(group.replicas[end]);
             slices.emplace_back(std::move(group.slices[end]));
@@ -3833,15 +3851,18 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                             .buffer_descriptor.transport_endpoint_);
                 const size_t bytes =
                     needs_staging ? CalculateSliceSize(op.slices) : 0;
+                const size_t staging_bytes =
+                    needs_staging ? StagingAllocationSize(*capacity, bytes) : 0;
                 if (needs_staging) {
-                    if (bytes > *capacity) {
+                    if (staging_bytes == 0 || staging_bytes > *capacity) {
                         op.transfer_summary.RecordFailure(
                             replica_type, ErrorCode::BUFFER_OVERFLOW);
                         op.AppendFailureContext(
                             "Store object exceeds staging capacity");
                         continue;
                     }
-                    if (bytes > *capacity - staged_bytes) drain_staged();
+                    if (staging_bytes > *capacity - staged_bytes)
+                        drain_staged();
                 }
                 std::optional<TransferFuture> submit_result;
                 if (replica.is_nof_replica()) {
@@ -3879,7 +3900,7 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
 
                 if (needs_staging) {
                     staged_writes.emplace_back(&op, std::move(*submit_result));
-                    staged_bytes += bytes;
+                    staged_bytes += staging_bytes;
                 } else {
                     op.pending_transfers.emplace_back(
                         replica_type, std::move(*submit_result));

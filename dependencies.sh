@@ -78,7 +78,7 @@ install_msgpack_cxx_headers() {
     work_dir=$(mktemp -d -t msgpack-cxx-XXXXXX)
     check_success "Failed to create msgpack-cxx temporary directory"
 
-    echo "Cloning msgpack-cxx ${version} from ${repo_url}..."
+    echo "Cloning msgpack-cxx ${version}..."
     git clone --depth 1 --branch "${version}" "${repo_url}" "${work_dir}/msgpack-c"
     check_success "Failed to clone msgpack-c ${version}"
 
