@@ -6689,6 +6689,10 @@ void Client::StorageHeartbeatThreadMain() {
         };
         auto result = RunRebuildRecovery(ops, kMaxAttempts, wait_before_retry);
         if (result) {
+            if (!enable_ha_rebuild_) {
+                rebuild_retry_pending_.store(false);
+                return;
+            }
             LOG(INFO)
                 << "[HA-REBUILD] client sent rebuild-complete signal view="
                 << view_version;
