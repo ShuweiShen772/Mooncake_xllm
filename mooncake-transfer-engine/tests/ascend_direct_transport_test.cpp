@@ -421,6 +421,7 @@ static std::vector<uintptr_t> g_deregistered_mem_handles;
 static std::set<std::string> g_connected;
 static std::mutex g_mutex;
 static std::function<void()> g_connect_hook;
+static std::function<void()> g_register_mem_hook;
 static bool g_was_initialize_called = false;
 static int g_next_handle = 1;
 static int g_connect_count = 0;
@@ -464,6 +465,7 @@ void reset() {
     g_deregistered_mem_handles.clear();
     g_connected.clear();
     g_connect_hook = {};
+    g_register_mem_hook = {};
     g_was_initialize_called = false;
     g_next_handle = 1;
     g_connect_count = 0;
@@ -767,6 +769,7 @@ Status AdxlEngine::GetTransferStatus(const TransferReq& req,
 Status AdxlEngine::RegisterMem(const MemDesc& mem, MemType type,
                                MemHandle& mem_handle) {
     (void)type;
+    if (g_register_mem_hook) g_register_mem_hook();
     std::lock_guard<std::mutex> lock(g_mutex);
     g_register_mem_count++;
     g_last_local_only = mem.local_only;
@@ -1614,6 +1617,31 @@ TEST_F(AscendDirectTransportTest, Memory_RegisterFailureRollsBackMetadata) {
                                              "cpu:0", true, true),
               0);
     EXPECT_EQ(getLocalBufferCount(transport.get()), buffer_count_before);
+}
+
+TEST_F(AscendDirectTransportTest,
+       Memory_RegisterDoesNotPublishBeforeRegistrationCompletes) {
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+    const auto before = getLocalBufferCount(transport.get());
+    std::promise<void> entered, resume;
+    auto entered_future = entered.get_future();
+    auto resume_future = resume.get_future().share();
+    g_register_mem_hook = [&] {
+        entered.set_value();
+        resume_future.wait();
+    };
+    auto result = std::async(std::launch::async, [&] {
+        return transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                              "cpu:0", true, true);
+    });
+    EXPECT_EQ(entered_future.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    EXPECT_EQ(getLocalBufferCount(transport.get()), before);
+    resume.set_value();
+    EXPECT_EQ(result.get(), 0);
+    g_register_mem_hook = {};
+    EXPECT_EQ(getLocalBufferCount(transport.get()), before + 1);
 }
 
 TEST_F(AscendDirectTransportTest, Memory_RegisterWithWildcardLocation) {
