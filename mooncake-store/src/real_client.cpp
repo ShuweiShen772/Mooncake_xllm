@@ -8466,11 +8466,25 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    return batch_get_into_multi_buffers_with_stats(
+        keys, all_buffers, all_sizes, prefer_alloc_in_same_node, nullptr);
+}
+
+std::vector<int> RealClient::batch_get_into_multi_buffers_with_stats(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    bool prefer_alloc_in_same_node, MultiBufferReadStats *stats) {
+    if (stats) {
+        stats->from_memory.assign(keys.size(), 0);
+        stats->query_us = 0;
+    }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {
                 return batch_get_into_multi_buffers_internal(
-                    keys, all_buffers, all_sizes, prefer_alloc_in_same_node);
+                    keys, all_buffers, all_sizes, prefer_alloc_in_same_node,
+                    stats);
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
@@ -8527,7 +8541,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
-    bool prefer_alloc_in_same_node) {
+    bool prefer_alloc_in_same_node, MultiBufferReadStats *stats) {
     // Validate preconditions
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
@@ -8552,7 +8566,13 @@ RealClient::batch_get_into_multi_buffers_internal(
         return results;
     }
     // Query metadata for all keys
+    const auto query_start = std::chrono::steady_clock::now();
     const auto query_results = client_->BatchQuery(keys);
+    if (stats) {
+        stats->query_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - query_start)
+                              .count();
+    }
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
         std::string key;
@@ -8620,6 +8640,9 @@ RealClient::batch_get_into_multi_buffers_internal(
             continue;
         }
         const auto replica = *best_replica;
+        if (stats) {
+            stats->from_memory[i] = replica.is_memory_replica();
+        }
         uint64_t total_size = calculate_total_size(replica);
         const auto &sizes = all_sizes[i];
         uint64_t dst_total_size = 0;

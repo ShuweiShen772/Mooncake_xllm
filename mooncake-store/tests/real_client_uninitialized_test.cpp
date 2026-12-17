@@ -81,6 +81,17 @@ TEST_F(RealClientUninitializedTest, BatchGetIntoMultiBuffersReturnsErrors) {
                     keys_.size());
 }
 
+TEST_F(RealClientUninitializedTest, BatchGetClearsPreviousReadStats) {
+    RealClient::MultiBufferReadStats stats;
+    stats.from_memory = {1};
+    stats.query_us = 42;
+    ExpectAllFailed(client_->batch_get_into_multi_buffers_with_stats(
+                        keys_, multi_buffers_, multi_sizes_, false, &stats),
+                    keys_.size());
+    EXPECT_EQ(stats.from_memory, std::vector<uint8_t>(keys_.size(), 0));
+    EXPECT_EQ(stats.query_us, 0U);
+}
+
 TEST_F(RealClientUninitializedTest, BatchGetBufferReturnsNullHandles) {
     auto results = client_->batch_get_buffer(keys_);
     ASSERT_EQ(results.size(), keys_.size());
