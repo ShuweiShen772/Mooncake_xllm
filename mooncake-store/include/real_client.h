@@ -211,17 +211,19 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         bool prefer_alloc_in_same_node);
 
-    struct MultiBufferReadStats {
+    template <typename T>
+    struct BatchReadResult {
+        std::vector<T> results;
         // Indexed by input key. Only meaningful for successful reads.
         std::vector<uint8_t> from_memory;
         uint64_t query_us = 0;
     };
 
-    std::vector<int> batch_get_into_multi_buffers_with_stats(
+    BatchReadResult<int> batch_read(
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
-        bool prefer_alloc_in_same_node, MultiBufferReadStats *stats);
+        bool prefer_alloc_in_same_node);
 
     /**
      * @brief Put object data directly from a pre-allocated buffer
@@ -787,12 +789,13 @@ class RealClient : public PyClient {
         const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
         const LocalDiskOffloadReader &local_disk_reader);
 
-    std::vector<tl::expected<int64_t, ErrorCode>>
+    using InternalReadResult = BatchReadResult<tl::expected<int64_t, ErrorCode>>;
+    InternalReadResult
     batch_get_into_multi_buffers_internal(
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
-        bool prefer_alloc_in_same_node, MultiBufferReadStats *stats = nullptr);
+        bool prefer_alloc_in_same_node);
 
     // Demand-side kick, shared by all get paths: a get headed for LOCAL_DISK
     // fires one promotion attempt for those keys (best-effort, non-blocking,

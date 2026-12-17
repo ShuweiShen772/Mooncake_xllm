@@ -6560,8 +6560,9 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     }
 
     return batch_get_into_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes,
-        prefer_alloc_in_same_node);
+               keys, real_buffers_result.value(), all_sizes,
+               prefer_alloc_in_same_node)
+        .results;
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
@@ -8466,45 +8467,34 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
-    return batch_get_into_multi_buffers_with_stats(
-        keys, all_buffers, all_sizes, prefer_alloc_in_same_node, nullptr);
+    return batch_read(keys, all_buffers, all_sizes, prefer_alloc_in_same_node)
+        .results;
 }
 
-std::vector<int> RealClient::batch_get_into_multi_buffers_with_stats(
+RealClient::BatchReadResult<int> RealClient::batch_read(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
-    bool prefer_alloc_in_same_node, MultiBufferReadStats *stats) {
-    if (stats) {
-        stats->from_memory.assign(keys.size(), 0);
-        stats->query_us = 0;
-    }
-    auto internal_results =
-        execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
-            [&]() {
-                return batch_get_into_multi_buffers_internal(
-                    keys, all_buffers, all_sizes, prefer_alloc_in_same_node,
-                    stats);
-            },
-            [this](const auto &) { return client_ != nullptr; },
-            [&](uint64_t latency_us, const auto &ret) {
-                std::vector<int> py_results;
-                py_results.reserve(ret.size());
-                for (const auto &item : ret) {
-                    py_results.push_back(to_py_ret(item));
-                }
-                client_->ObserveTransferOperation(
-                    TransferOperationKind::kRead,
-                    "batch_get_into_multi_buffers",
-                    sum_positive_results(py_results), latency_us);
-            });
-    std::vector<int> results;
-    results.reserve(internal_results.size());
-
-    for (const auto &result : internal_results) {
-        results.push_back(to_py_ret(result));
-    }
-    return results;
+    bool prefer_alloc_in_same_node) {
+    return execute_timed_operation<BatchReadResult<int>>(
+        [&]() {
+            auto read = batch_get_into_multi_buffers_internal(
+                keys, all_buffers, all_sizes, prefer_alloc_in_same_node);
+            BatchReadResult<int> output;
+            output.results.reserve(read.results.size());
+            for (const auto &item : read.results) {
+                output.results.push_back(to_py_ret(item));
+            }
+            output.from_memory = std::move(read.from_memory);
+            output.query_us = read.query_us;
+            return output;
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &read) {
+            client_->ObserveTransferOperation(
+                TransferOperationKind::kRead, "batch_get_into_multi_buffers",
+                sum_positive_results(read.results), latency_us);
+        });
 }
 
 void RealClient::KickPrefetchForDiskHeadedKeys(
@@ -8536,17 +8526,20 @@ void RealClient::KickPrefetchForDiskHeadedKeys(
     prefetcher_->TriggerPrefetch(disk_keys, /*ignore_cooldown=*/true);
 }
 
-std::vector<tl::expected<int64_t, ErrorCode>>
+RealClient::InternalReadResult
 RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
-    bool prefer_alloc_in_same_node, MultiBufferReadStats *stats) {
+    bool prefer_alloc_in_same_node) {
+    InternalReadResult read;
+    read.from_memory.resize(keys.size());
+    auto &results = read.results;
     // Validate preconditions
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        results.assign(keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        return read;
     }
     const bool group_by_target = GroupMultiBufferTransfers(
         client_->GetProtocol(), prefer_alloc_in_same_node);
@@ -8555,24 +8548,21 @@ RealClient::batch_get_into_multi_buffers_internal(
         LOG(ERROR) << "Input vector sizes mismatch: keys=" << keys.size()
                    << ", buffers=" << all_buffers.size()
                    << ", sizes=" << all_sizes.size();
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        results.assign(keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        return read;
     }
 
     const size_t num_keys = keys.size();
-    std::vector<tl::expected<int64_t, ErrorCode>> results;
     results.reserve(num_keys);
     if (num_keys == 0) {
-        return results;
+        return read;
     }
     // Query metadata for all keys
     const auto query_start = std::chrono::steady_clock::now();
     const auto query_results = client_->BatchQuery(keys);
-    if (stats) {
-        stats->query_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                              std::chrono::steady_clock::now() - query_start)
-                              .count();
-    }
+    read.query_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - query_start)
+                        .count();
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
         std::string key;
@@ -8640,9 +8630,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             continue;
         }
         const auto replica = *best_replica;
-        if (stats) {
-            stats->from_memory[i] = replica.is_memory_replica();
-        }
+        read.from_memory[i] = replica.is_memory_replica();
         uint64_t total_size = calculate_total_size(replica);
         const auto &sizes = all_sizes[i];
         uint64_t dst_total_size = 0;
@@ -8711,7 +8699,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     }
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_ops.empty()) {
-        return results;
+        return read;
     }
 
     // ---- Memory/NOF replica: existing BatchGet path ----
@@ -8990,7 +8978,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
     }
 
-    return results;
+    return read;
 }
 
 tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
