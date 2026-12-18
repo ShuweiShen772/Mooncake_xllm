@@ -216,6 +216,9 @@ class RealClient : public PyClient {
         std::vector<T> results;
         // Indexed by input key. Only meaningful for successful reads.
         std::vector<uint8_t> from_memory;
+        // 0: endpoint local to this client; 1: remote endpoint; 2: no
+        // comparable endpoint (for example DISK or DFS).
+        std::vector<uint8_t> source_location;
         uint64_t query_us = 0;
     };
 

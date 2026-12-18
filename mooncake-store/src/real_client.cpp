@@ -8486,6 +8486,7 @@ RealClient::BatchReadResult<int> RealClient::batch_read(
                 output.results.push_back(to_py_ret(item));
             }
             output.from_memory = std::move(read.from_memory);
+            output.source_location = std::move(read.source_location);
             output.query_us = read.query_us;
             return output;
         },
@@ -8534,6 +8535,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     bool prefer_alloc_in_same_node) {
     InternalReadResult read;
     read.from_memory.resize(keys.size());
+    read.source_location.assign(keys.size(), 2);
     auto &results = read.results;
     // Validate preconditions
     if (!client_) {
@@ -8631,6 +8633,11 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
         const auto replica = *best_replica;
         read.from_memory[i] = replica.is_memory_replica();
+        const auto endpoint = replica.transport_endpoint();
+        if (endpoint.has_value()) {
+            read.source_location[i] =
+                local_endpoints.count(*endpoint) != 0 ? 0 : 1;
+        }
         uint64_t total_size = calculate_total_size(replica);
         const auto &sizes = all_sizes[i];
         uint64_t dst_total_size = 0;

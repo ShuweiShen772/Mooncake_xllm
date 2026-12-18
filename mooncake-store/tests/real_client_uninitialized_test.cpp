@@ -86,6 +86,7 @@ TEST_F(RealClientUninitializedTest, BatchReadReturnsErrorsWithoutQuery) {
                                           false);
     ExpectAllFailed(read.results, keys_.size());
     EXPECT_EQ(read.from_memory, std::vector<uint8_t>(keys_.size(), 0));
+    EXPECT_EQ(read.source_location, std::vector<uint8_t>(keys_.size(), 2));
     EXPECT_EQ(read.query_us, 0U);
 }
 
