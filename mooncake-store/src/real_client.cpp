@@ -8633,8 +8633,17 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
         const auto replica = *best_replica;
         read.from_memory[i] = replica.is_memory_replica();
-        const auto endpoint = replica.transport_endpoint();
-        if (endpoint.has_value()) {
+        const std::string *endpoint = nullptr;
+        if (replica.is_memory_replica()) {
+            endpoint = &replica.get_memory_descriptor()
+                            .buffer_descriptor.transport_endpoint_;
+        } else if (replica.is_nof_replica()) {
+            endpoint = &replica.get_nof_descriptor()
+                            .buffer_descriptor.transport_endpoint_;
+        } else if (replica.is_local_disk_replica()) {
+            endpoint = &replica.get_local_disk_descriptor().transport_endpoint;
+        }
+        if (endpoint != nullptr && !endpoint->empty()) {
             read.source_location[i] =
                 local_endpoints.count(*endpoint) != 0 ? 0 : 1;
         }
