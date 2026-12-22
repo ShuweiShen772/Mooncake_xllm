@@ -325,6 +325,17 @@ if(USE_TCP)
                                                        gtest_main CUDA::cudart)
     add_test(NAME tcp_cuda_staging_test COMMAND tcp_cuda_staging_test)
   endif()
+
+  if(USE_ASCEND
+     OR USE_ASCEND_DIRECT
+     OR USE_ASCEND_HETEROGENEOUS
+     OR USE_UBSHMEM)
+    add_executable(tcp_ascend_staging_test
+                   ${WORKSPACE}/tcp_ascend_staging_test.cpp)
+    target_link_libraries(tcp_ascend_staging_test PUBLIC transfer_engine gtest
+                                                         gtest_main)
+    add_test(NAME tcp_ascend_staging_test COMMAND tcp_ascend_staging_test)
+  endif()
 endif()
 
 add_executable(tcp_address_validation_test
@@ -525,6 +536,28 @@ if(USE_UB)
   # conditions and other stability issues, so keep it out of CI for now. Run
   # manually with ./ub_transport_test. add_test(NAME ub_transport_test COMMAND
   # ub_transport_test)
+
+  # Hardware-free unit tests for #3503 (auto-chunking registrations larger than
+  # max_seg_size and splitting cross-BufferDesc transfers).
+  add_executable(ub_large_seg_unit_test ${WORKSPACE}/ub_large_seg_unit_test.cpp)
+  target_link_libraries(
+    ub_large_seg_unit_test PUBLIC transfer_engine gtest gtest_main glog::glog
+                                  pthread)
+  target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
+  add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  # Device identity when a UB device fails to initialize (#6053). The end-to-end
+  # case needs the mock URMA device, so skip it when linking real liburma.
+  if(NOT URMA_LIBRARY)
+    add_executable(ub_device_identity_test
+                   ${WORKSPACE}/ub_device_identity_test.cpp)
+    target_link_libraries(
+      ub_device_identity_test PUBLIC transfer_engine gtest gtest_main
+                                     glog::glog pthread)
+    target_include_directories(ub_device_identity_test
+                               PRIVATE ${urma_INCLUDE_DIR})
+    add_test(NAME ub_device_identity_test COMMAND ub_device_identity_test)
+  endif()
 endif()
 
 if(USE_SUNRISE)
