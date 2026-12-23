@@ -1747,7 +1747,21 @@ class Client::ChecksumBatch {
                 return false;
         }
         // Keep CRC work independent of the transfer and client control pools.
-        static ThreadPool pool(4);
+        static ThreadPool pool([] {
+            constexpr int kDefaultThreads = 8;
+            const char* raw = std::getenv("MC_STORE_CRC_THREADS");
+            if (!raw || !*raw) return kDefaultThreads;
+            const auto end = raw + std::strlen(raw);
+            int threads = 0;
+            auto [ptr, ec] = std::from_chars(raw, end, threads);
+            if (ec != std::errc{} || ptr != end || threads < 1 ||
+                threads > 32) {
+                LOG(WARNING) << "MC_STORE_CRC_THREADS must be in [1, 32], "
+                             << "using " << kDefaultThreads;
+                return kDefaultThreads;
+            }
+            return threads;
+        }());
         auto task =
             std::make_shared<std::packaged_task<void()>>([slices, &output] {
                 CrcChecksum checksum;
