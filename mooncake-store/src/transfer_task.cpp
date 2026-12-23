@@ -726,6 +726,63 @@ void MemcpyWorkerPool::submitTask(MemcpyTask task) {
     queue_cv_.notify_one();
 }
 
+namespace {
+
+constexpr size_t kParallelHostMemcpyMinBytes = 4ULL * 1024 * 1024;
+constexpr size_t kParallelHostMemcpyMinChunkBytes = 512ULL * 1024;
+constexpr size_t kParallelHostMemcpyThreads = 6;
+
+void ParallelHostMemcpy(const std::vector<MemcpyOperation>& ops,
+                        size_t total_bytes) {
+    struct CopyChunk {
+        char* dst;
+        const char* src;
+        size_t len;
+    };
+    const size_t target_chunk = std::max<size_t>(
+        kParallelHostMemcpyMinChunkBytes,
+        (total_bytes + kParallelHostMemcpyThreads - 1) /
+            kParallelHostMemcpyThreads);
+    std::vector<CopyChunk> chunks;
+    chunks.reserve(ops.size() + kParallelHostMemcpyThreads);
+    for (const auto& op : ops) {
+        size_t off = 0;
+        while (off < op.size) {
+            const size_t n = std::min(target_chunk, op.size - off);
+            chunks.push_back({static_cast<char*>(op.dest) + off,
+                              static_cast<const char*>(op.src) + off, n});
+            off += n;
+        }
+    }
+    if (chunks.size() <= 1) {
+        for (const auto& c : chunks) {
+            std::memcpy(c.dst, c.src, c.len);
+        }
+        return;
+    }
+    const size_t nthreads = std::min(kParallelHostMemcpyThreads, chunks.size());
+    std::atomic<size_t> next_idx{0};
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads - 1);
+    auto run = [&]() {
+        while (true) {
+            const size_t idx =
+                next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= chunks.size()) break;
+            std::memcpy(chunks[idx].dst, chunks[idx].src, chunks[idx].len);
+        }
+    };
+    for (size_t t = 1; t < nthreads; ++t) {
+        workers.emplace_back(run);
+    }
+    run();
+    for (auto& w : workers) {
+        w.join();
+    }
+}
+
+}  // namespace
+
 void MemcpyWorkerPool::workerThread() {
     VLOG(2) << "MemcpyWorkerPool worker thread started";
 
@@ -755,6 +812,26 @@ void MemcpyWorkerPool::workerThread() {
                 bool ok = true;
                 auto runtime_accelerator =
                     device::GetAcceleratorRegistry().RuntimeAccelerators();
+                size_t total_host_bytes = 0;
+                bool all_host = !task.operations.empty();
+                for (const auto& op : task.operations) {
+                    total_host_bytes += op.size;
+                    if (all_host &&
+                        (runtime_accelerator.FindDeviceForPointer(op.src,
+                                                                  nullptr) ||
+                         runtime_accelerator.FindDeviceForPointer(op.dest,
+                                                                  nullptr))) {
+                        all_host = false;
+                        break;
+                    }
+                }
+                if (all_host &&
+                    total_host_bytes >= kParallelHostMemcpyMinBytes &&
+                    std::chrono::steady_clock::now() < task.deadline) {
+                    ParallelHostMemcpy(task.operations, total_host_bytes);
+                    task.state->set_completed(ErrorCode::OK);
+                    continue;
+                }
                 for (const auto& op : task.operations) {
                     if (std::chrono::steady_clock::now() >= task.deadline) {
                         ok = false;
@@ -859,6 +936,19 @@ class StoreTransferBuffer {
     bool CopyReads() {
         auto accelerator =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
+        size_t total_bytes = 0;
+        bool all_host = true;
+        for (const auto& read : reads_) {
+            total_bytes += read.size;
+            if (all_host &&
+                accelerator.FindDeviceForPointer(read.dest, nullptr)) {
+                all_host = false;
+            }
+        }
+        if (all_host && total_bytes >= kParallelHostMemcpyMinBytes) {
+            ParallelHostMemcpy(reads_, total_bytes);
+            return true;
+        }
         for (const auto& read : reads_) {
             if (!accelerator.CopyFromHost(read.dest, read.src, read.size))
                 return false;

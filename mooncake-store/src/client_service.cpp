@@ -2080,10 +2080,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         owned_reads
             ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
             : std::nullopt;
-    for (auto& [endpoint, group] : target_groups) {
+    auto submit_endpoint_group = [&](const std::string& endpoint, auto& group,
+                                     std::optional<size_t> group_capacity) {
         SubmitStoreGroup(
             *transfer_submitter_, group, TransferRequest::READ,
-            TransferIntent::kForegroundGet, capacity,
+            TransferIntent::kForegroundGet, group_capacity,
             [&](size_t) { return group.deadline; },
             [&](size_t begin, size_t end,
                 const std::optional<TransferFuture>& future, ErrorCode error) {
@@ -2104,6 +2105,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                     results[index] = tl::unexpected(error);
                 }
             });
+    };
+    // Submit local-memcpy groups asynchronously first so CPU copy overlaps with
+    // remote transport transfers (matches BatchPut; local copies do not use
+    // staging capacity).
+    for (auto& [endpoint, group] : target_groups) {
+        if (transfer_submitter_->canUseLocalMemcpy(endpoint)) {
+            submit_endpoint_group(endpoint, group, std::nullopt);
+        }
+    }
+    for (auto& [endpoint, group] : target_groups) {
+        if (!transfer_submitter_->canUseLocalMemcpy(endpoint)) {
+            submit_endpoint_group(endpoint, group, capacity);
+        }
     }
 
     if (!dfs_read_requests.empty()) {
