@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <future>
 #include <iomanip>
 #include <limits>
 #if defined(__linux__)
@@ -1726,6 +1727,59 @@ tl::expected<uint64_t, ErrorCode> Client::ComputeObjectChecksumForSlices(
     return checksum.Finalize();
 }
 
+// Only complete host objects can be checksummed without the caller's device
+// context. Workers borrow the payload until the batch joins, never past return.
+class Client::ChecksumBatch {
+   public:
+    ~ChecksumBatch() {
+        for (auto& job : jobs_)
+            if (job.valid()) job.wait();
+    }
+
+    bool Submit(const std::vector<Slice>& slices, size_t size,
+                std::optional<uint64_t>& output) {
+        if (size < 64 * 1024 || CalculateSliceSize(slices) != size)
+            return false;
+        auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+        for (const auto& slice : slices) {
+            if (slice.size &&
+                (!slice.ptr || runtime.FindDeviceForPointer(slice.ptr)))
+                return false;
+        }
+        // Keep CRC work independent of the transfer and client control pools.
+        static ThreadPool pool(4);
+        auto task =
+            std::make_shared<std::packaged_task<void()>>([slices, &output] {
+                CrcChecksum checksum;
+                for (const auto& slice : slices)
+                    checksum.Update(slice.ptr, slice.size);
+                output = checksum.Finalize();
+            });
+        jobs_.push_back(task->get_future());
+        pool.enqueue([task] { (*task)(); });
+        return true;
+    }
+
+    void Join() {
+        for (auto& job : jobs_) job.get();
+        jobs_.clear();
+    }
+
+   private:
+    std::vector<std::future<void>> jobs_;
+};
+
+static tl::expected<void, ErrorCode> CheckObjectChecksum(const std::string& key,
+                                                         uint64_t actual,
+                                                         uint64_t expected) {
+    if (actual != expected) {
+        LOG(ERROR) << "object_checksum_mismatch key=" << key
+                   << " expected=" << expected << " actual=" << actual;
+        return tl::unexpected(ErrorCode::CHECKSUM_MISMATCH);
+    }
+    return {};
+}
+
 tl::expected<void, ErrorCode> Client::VerifyObjectChecksum(
     const std::string& object_key, const std::vector<Slice>& slices,
     size_t object_size, std::optional<uint64_t> expected_checksum) {
@@ -1742,13 +1796,8 @@ tl::expected<void, ErrorCode> Client::VerifyObjectChecksum(
     if (!actual_checksum) {
         return tl::unexpected(actual_checksum.error());
     }
-    if (*actual_checksum != *expected_checksum) {
-        LOG(ERROR) << "object_checksum_mismatch key=" << object_key
-                   << " expected=" << *expected_checksum
-                   << " actual=" << *actual_checksum;
-        return tl::unexpected(ErrorCode::CHECKSUM_MISMATCH);
-    }
-    return {};
+    return CheckObjectChecksum(object_key, *actual_checksum,
+                               *expected_checksum);
 }
 
 tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
@@ -2070,12 +2119,25 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
 
     const bool owned_reads = transfer_submitter_->usesOwnedStoreBuffers();
-    if (owned_reads) {
-        // Return staging from earlier per-key reads before submitting a
-        // capacity-sized chunk. Only one protected endpoint chunk is live
-        // here, so a large batch does not reserve its entire byte footprint.
-        for (auto& item : pending_transfers) std::get<2>(item).get();
-    }
+    const bool parallel = (object_checksum_enabled_ || enable_ha_rebuild_) &&
+                          object_keys.size() > 1;
+    std::vector<std::optional<uint64_t>> computed(parallel ? object_keys.size()
+                                                           : 0);
+    ChecksumBatch checksums;
+    size_t next = 0;
+    // A completed chunk has copied out of staging. Verify its destinations
+    // while the next chunk transfers, then publish only after all checks.
+    auto drain = [&] {
+        for (; next < pending_transfers.size(); ++next) {
+            auto& [i, key, future, replica, cached] = pending_transfers[next];
+            if (future.get() == ErrorCode::OK && parallel &&
+                query_results[i].object_checksum) {
+                checksums.Submit(slices.at(key), calculate_total_size(replica),
+                                 computed[i]);
+            }
+        }
+    };
+    if (owned_reads) drain();
     const auto capacity =
         owned_reads
             ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
@@ -2104,6 +2166,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                         << ", endpoint=" << endpoint << ", error=" << error;
                     results[index] = tl::unexpected(error);
                 }
+                if (group_capacity && parallel) drain();
             });
     };
     // Submit local-memcpy groups asynchronously first so CPU copy overlaps with
@@ -2193,7 +2256,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 << ", latency_us=" << dfs_read_latency_us;
     }
 
-    // Wait for all transfers to complete
+    if (parallel) drain();
+    checksums.Join();
     for (auto& [index, key, future, stored_replica, cache_used] :
          pending_transfers) {
         ErrorCode result = future.get();
@@ -2214,9 +2278,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
-            auto checksum_result = VerifyObjectChecksum(
-                key, slices_it->second, calculate_total_size(stored_replica),
-                query_results[index].object_checksum);
+            auto expected = query_results[index].object_checksum;
+            auto checksum_result =
+                parallel && computed[index]
+                    ? CheckObjectChecksum(key, *computed[index], *expected)
+                    : VerifyObjectChecksum(key, slices_it->second,
+                                           calculate_total_size(stored_replica),
+                                           expected);
             if (!checksum_result) {
                 results[index] = tl::unexpected(checksum_result.error());
                 continue;
@@ -3428,13 +3496,18 @@ std::vector<PutOperation> Client::CreatePutOperations(
     return ops;
 }
 
-void Client::ComputeBatchObjectChecksums(std::vector<PutOperation>& ops) {
+void Client::ComputeBatchObjectChecksums(std::vector<PutOperation>& ops,
+                                         ChecksumBatch& checksums) {
     if (!object_checksum_enabled_ && !enable_ha_rebuild_) {
         return;
     }
     for (auto& op : ops) {
-        auto checksum_result = ComputeObjectChecksumForSlices(
-            op.key, op.slices, CalculateSliceSize(op.slices));
+        const size_t size = CalculateSliceSize(op.slices);
+        if (ops.size() > 1 &&
+            checksums.Submit(op.slices, size, op.object_checksum))
+            continue;
+        auto checksum_result =
+            ComputeObjectChecksumForSlices(op.key, op.slices, size);
         if (!checksum_result) {
             op.SetTerminalError(checksum_result.error(),
                                 PutOperationState::MASTER_FAILED,
@@ -4653,7 +4726,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         client_cfg.preferred_segment = local_hostname_;
     }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices);
-    ComputeBatchObjectChecksums(ops);
+    ChecksumBatch checksums;
+    ComputeBatchObjectChecksums(ops, checksums);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
             return std::vector<tl::expected<void, ErrorCode>>(
@@ -4661,12 +4735,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         }
     }
     StartBatchPut(ops, client_cfg);
+    if (stager) checksums.Join();  // The stager may replace source buffers.
     StageWriteBuffersForRemoteReplicas(ops, stager);
 
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
+    checksums.Join();
     SubmitDfsWrites(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
@@ -4703,7 +4779,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
         client_cfg.preferred_segment = local_hostname_;
     }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices);
-    ComputeBatchObjectChecksums(ops);
+    ChecksumBatch checksums;
+    ComputeBatchObjectChecksums(ops, checksums);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
             return std::vector<tl::expected<void, ErrorCode>>(
@@ -4712,11 +4789,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     }
 
     StartBatchUpsert(ops, client_cfg);
+    if (stager) checksums.Join();  // The stager may replace source buffers.
     StageWriteBuffersForRemoteReplicas(ops, stager);
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
+    checksums.Join();
     SubmitDfsWrites(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)

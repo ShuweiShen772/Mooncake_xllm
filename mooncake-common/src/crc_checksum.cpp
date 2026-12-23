@@ -2,6 +2,12 @@
 
 #include <array>
 
+#if defined(__linux__) && defined(__aarch64__) && defined(__AARCH64EL__)
+#include <arm_neon.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+
 namespace mooncake {
 
 namespace {
@@ -62,6 +68,52 @@ inline uint64_t UpdateByteAtATime(uint64_t crc, const uint8_t* bytes,
     return crc;
 }
 
+#if defined(__linux__) && defined(__aarch64__) && defined(__AARCH64EL__)
+// A big-endian block represents a polynomial, with the high word in lane 1.
+inline uint8x16_t ReverseBlock(uint8x16_t block) {
+    block = vrev64q_u8(block);
+    return vextq_u8(block, block, 8);
+}
+
+constexpr uint64_t XPower(unsigned bits) {
+    uint64_t value = 1;
+    for (unsigned i = 0; i < bits; i += 8)
+        value = AdvanceOneByte(value, kCrc64EcmaTable.data());
+    return value;
+}
+
+// Fold a 128-bit polynomial forward by Bits modulo the ECMA polynomial.
+// The two products fit in 128 bits, so final reduction can be deferred.
+template <unsigned Bits>
+__attribute__((target("+crypto"))) inline uint8x16_t Fold(uint8x16_t block) {
+    const auto words = vreinterpretq_u64_u8(block);
+    constexpr auto low = XPower(Bits);
+    constexpr auto high = XPower(Bits + 64);
+    return vreinterpretq_u8_p128(vmull_p64(vgetq_lane_u64(words, 0), low) ^
+                                 vmull_p64(vgetq_lane_u64(words, 1), high));
+}
+
+__attribute__((target("+crypto"))) uint64_t UpdatePmull(uint64_t crc,
+                                                        const uint8_t* bytes,
+                                                        size_t size) {
+    // Four independent lanes hide PMULL latency. size is a multiple of 64.
+    uint8x16_t lanes[4];
+    for (int i = 0; i < 4; ++i)
+        lanes[i] = ReverseBlock(vld1q_u8(bytes + 16 * i));
+    lanes[0] ^=
+        vreinterpretq_u8_u64(vcombine_u64(vdup_n_u64(0), vdup_n_u64(crc)));
+    for (size_t offset = 64; offset < size; offset += 64) {
+        for (int i = 0; i < 4; ++i)
+            lanes[i] = Fold<512>(lanes[i]) ^
+                       ReverseBlock(vld1q_u8(bytes + offset + 16 * i));
+    }
+    for (int i = 1; i < 4; ++i) lanes[0] = Fold<128>(lanes[0]) ^ lanes[i];
+    uint8_t last[16];
+    vst1q_u8(last, ReverseBlock(lanes[0]));
+    return UpdateByteAtATime(0, last, sizeof(last));
+}
+#endif
+
 }  // namespace
 
 void CrcChecksum::Update(const void* data, size_t size) {
@@ -73,6 +125,15 @@ void CrcChecksum::Update(const void* data, size_t size) {
     // issue them in parallel. Measured ~4.8x on an Ice Lake Xeon (3.13 -> 0.65
     // ns/byte).
     uint64_t crc = crc_;
+#if defined(__linux__) && defined(__aarch64__) && defined(__AARCH64EL__)
+    static const bool pmull = (getauxval(AT_HWCAP) & HWCAP_PMULL) != 0;
+    if (pmull && size >= 256) {
+        const size_t bulk = size - size % 64;
+        crc = UpdatePmull(crc, bytes, bulk);
+        bytes += bulk;
+        size -= bulk;
+    }
+#endif
     while (size >= 8) {
         crc ^= LoadBigEndian64(bytes);
         crc = kCrc64EcmaTables[7][crc >> 56] ^

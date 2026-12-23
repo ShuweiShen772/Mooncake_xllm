@@ -5,6 +5,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -842,40 +843,66 @@ TEST_F(ClientIntegrationTest, ObjectChecksumRejectsCorruptedObject) {
 }
 
 TEST_F(ClientIntegrationTest, BatchPutPreservesObjectChecksumPairing) {
-    if (!ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
-        GTEST_SKIP() << "MOONCAKE_STORE_CHECKSUM is not enabled";
-    }
+    if (!ClientObjectChecksumConfig::IsEnabledAtFirstUse() &&
+        !test_client_->IsHaRebuildEnabled())
+        GTEST_SKIP() << "Checksums are disabled";
 
-    const std::vector<ObjectKey> keys = {"checksum_batch_a",
-                                         "checksum_batch_b"};
-    const std::vector<std::string> values = {"first-object",
-                                             "different-second-object"};
-    std::vector<std::vector<Slice>> batched_slices;
-    std::vector<void*> buffers;
-    batched_slices.reserve(values.size());
-    buffers.reserve(values.size());
-    for (const auto& value : values) {
-        void* buffer = client_buffer_allocator_->allocate(value.size());
-        memcpy(buffer, value.data(), value.size());
-        buffers.emplace_back(buffer);
-        batched_slices.push_back({Slice{buffer, value.size()}});
-    }
-
-    ReplicateConfig config;
-    config.replica_num = 1;
-    auto results = test_client_->BatchPut(keys, batched_slices, config);
-    ASSERT_EQ(results.size(), keys.size());
-    for (const auto& result : results) {
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
-    }
-
+    const std::vector<ObjectKey> keys{"crc_a", "crc_b", "crc_c", "crc_d"};
+    // Mix inline and parallel checksums. A 1 MiB staging pool splits the batch.
+    const size_t sizes[] = {17, 384 * 1024 + 7, 384 * 1024, 384 * 1024 + 3};
+    std::vector<std::vector<Slice>> input;
+    std::unordered_map<std::string, std::vector<Slice>> output;
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto query_result = test_client_->Query(keys[i]);
-        ASSERT_TRUE(query_result.has_value()) << toString(query_result.error());
-        ASSERT_TRUE(query_result->object_checksum.has_value());
-        EXPECT_EQ(*query_result->object_checksum,
-                  ComputeCrcChecksum(values[i].data(), values[i].size()));
-        client_buffer_allocator_->deallocate(buffers[i], values[i].size());
+        const auto size = sizes[i];
+        auto* data =
+            static_cast<char*>(client_buffer_allocator_->allocate(size));
+        ASSERT_NE(data, nullptr);
+        std::memset(data, 'a' + i, size);
+        input.push_back({{data, 13}, {data + 13, size - 13}});
+        output[keys[i]] = {{client_buffer_allocator_->allocate(size), size}};
+    }
+    const auto put =
+        test_client_->BatchPut(keys, input, ReplicateConfig{}, {}, true);
+    ASSERT_EQ(put.size(), keys.size());
+    std::vector<QueryResult> queries;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(put[i]);
+        auto query = test_client_->Query(keys[i]);
+        ASSERT_TRUE(query);
+        ASSERT_EQ(query->object_checksum,
+                  ComputeCrcChecksum(input[i][0].ptr, sizes[i]));
+        queries.push_back(std::move(*query));
+    }
+    ASSERT_TRUE(queries[1].replicas.at(0).is_memory_replica());
+    auto* stored =
+        reinterpret_cast<char*>(queries[1]
+                                    .replicas[0]
+                                    .get_memory_descriptor()
+                                    .buffer_descriptor.buffer_address_);
+    stored[0] ^= 1;
+    for (bool grouped : {true, false}) {
+        // Ungrouped transfers must fit in staging simultaneously.
+        const size_t count = grouped ? keys.size() : keys.size() - 1;
+        const auto results = test_client_->BatchGet(
+            {keys.begin(), keys.begin() + count},
+            {queries.begin(), queries.begin() + count}, output, grouped);
+        ASSERT_EQ(results.size(), count);
+        for (size_t i = 0; i < count; ++i) {
+            if (i == 1) {
+                ASSERT_FALSE(results[i]);
+                EXPECT_EQ(results[i].error(), ErrorCode::CHECKSUM_MISMATCH);
+            } else {
+                ASSERT_TRUE(results[i]);
+                EXPECT_EQ(std::memcmp(output[keys[i]][0].ptr, input[i][0].ptr,
+                                      sizes[i]),
+                          0);
+            }
+        }
+    }
+    stored[0] ^= 1;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        client_buffer_allocator_->deallocate(input[i][0].ptr, sizes[i]);
+        client_buffer_allocator_->deallocate(output[keys[i]][0].ptr, sizes[i]);
     }
 }
 

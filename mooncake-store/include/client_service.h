@@ -1139,7 +1139,9 @@ class Client {
     void StartBatchPut(std::vector<PutOperation>& ops,
                        const ReplicateConfig& config,
                        bool allow_write_attempt = true);
-    void ComputeBatchObjectChecksums(std::vector<PutOperation>& ops);
+    class ChecksumBatch;
+    void ComputeBatchObjectChecksums(std::vector<PutOperation>& ops,
+                                     ChecksumBatch& checksums);
     void StageWriteBuffersForRemoteReplicas(std::vector<PutOperation>& ops,
                                             const WriteBufferStager& stager);
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);

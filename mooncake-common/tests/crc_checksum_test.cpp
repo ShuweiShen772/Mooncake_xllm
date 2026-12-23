@@ -94,4 +94,18 @@ TEST(CrcChecksumTest, MatchesBitwiseReferenceForUnalignedInput) {
     }
 }
 
+TEST(CrcChecksumTest, FoldedBlocksMatchReferenceWithSeedAndUnalignedTails) {
+    auto data = MakePattern(8192);
+    for (size_t i = 0; i < data.size(); ++i) data[i] ^= i >> 8;
+    for (size_t size = 255; size <= 384; ++size) {
+        const auto* start = data.data() + size % 16;
+        CrcChecksum crc;
+        crc.Update(start, 13);
+        crc.Update(start + 13, size);
+        crc.Update(start + 13 + size, 4097);
+        EXPECT_EQ(crc.Finalize(), ReferenceCrc64Ecma(start, 13 + size + 4097))
+            << size;
+    }
+}
+
 }  // namespace mooncake
