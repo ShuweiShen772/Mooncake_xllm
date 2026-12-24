@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -133,6 +134,68 @@ class FileStorageTest : public ::testing::Test {
             bytes += static_cast<uintmax_t>(info.st_blocks) * 512;
         }
         return bytes;
+    }
+
+    // Offloading an object must not lease it: a leased object cannot be
+    // evicted, so with SSD offload on, DRAM fills with leased objects and
+    // puts fail.
+    void RunOffloadLeaseScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(60 * 1000)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        constexpr size_t kSize = 128;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        const std::string key = "offload-lease-key";
+        auto* buffer = allocator.allocate(kSize);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'o', kSize);
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        std::vector<Slice> slices{{buffer, kSize}};
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        allocator.deallocate(buffer, kSize);
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/offload_lease";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+
+        std::vector<OffloadTaskItem> tasks;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+        ASSERT_EQ(1, tasks.size());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        ASSERT_TRUE(
+            backend->GetObjectDataSize(TenantId::Default().MakeScopedKey(key)));
+
+        // A non-forced remove is refused while the object holds a lease.
+        EXPECT_TRUE(client->Remove(key));
+
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
     void RunOrdinaryRemoveAllReclaimScenario(StorageBackendType backend_type) {
@@ -320,8 +383,8 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(removed);
         EXPECT_EQ(1, *removed);
         ASSERT_TRUE(storage.Heartbeat());
-        EXPECT_TRUE(client->Query(keys[1]));
-        EXPECT_TRUE(client->Query(manifest_key));
+        EXPECT_TRUE(client->QueryReadOnly(keys[1]));
+        EXPECT_TRUE(client->QueryReadOnly(manifest_key));
         ASSERT_NO_FATAL_FAILURE(check_payload());
         storage.config_.disk_eviction_high_watermark_ratio = 1e-12;
         storage.config_.disk_eviction_low_watermark_ratio = 0.5e-12;
@@ -360,14 +423,81 @@ class FileStorageTest : public ::testing::Test {
             {.identity = identity,
              .expected_metadata_generation = (*ready)->metadata_generation});
         ASSERT_TRUE(deleted && *deleted);
-        EXPECT_FALSE(client->Query(keys[1]));
-        EXPECT_FALSE(client->Query(manifest_key));
+        EXPECT_FALSE(client->QueryReadOnly(keys[1]));
+        EXPECT_FALSE(client->QueryReadOnly(manifest_key));
         storage.config_.disk_eviction_high_watermark_ratio = 1e-12;
         storage.config_.disk_eviction_low_watermark_ratio = 0.5e-12;
         ASSERT_TRUE(storage.Heartbeat());
         EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
         EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
+    void RunDeferredHeartbeatTailScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = created.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+        void* buffer = allocator.allocate(128);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 't', 128);
+        std::vector<Slice> slices{{buffer, 128}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        ASSERT_TRUE(client->Put("heartbeat-tail", slices, replicate));
+
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.storage_filepath = data_path + "/heartbeat_tail";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 10;
+        bucket_config.flush_partial_buckets = false;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        ASSERT_TRUE(storage.RegisterLocalMemory());
+        storage.enable_offloading_ = true;
+        ASSERT_TRUE(storage.Heartbeat());
+        ASSERT_EQ(1u, storage.deferred_task_by_storage_key_.size());
+        EXPECT_EQ(1u, backend->UngroupedOffloadingObjectsSize());
+        std::vector<OffloadTaskItem> fresh;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, fresh));
+        ASSERT_TRUE(fresh.empty());
+
+        ASSERT_TRUE(storage.Heartbeat());
+        EXPECT_TRUE(storage.deferred_task_by_storage_key_.empty());
+        EXPECT_EQ(0u, backend->UngroupedOffloadingObjectsSize());
+        auto query = client->QueryReadOnly("heartbeat-tail");
+        ASSERT_TRUE(query);
+        EXPECT_EQ(1u,
+                  std::count_if(query->replicas.begin(), query->replicas.end(),
+                                [](const auto& replica) {
+                                    return replica.is_local_disk_replica();
+                                }));
+        std::vector<OffloadTaskItem> remaining;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, remaining));
+        EXPECT_TRUE(remaining.empty());
+        EXPECT_TRUE(client->Upsert("heartbeat-tail", slices, replicate));
     }
 
     void RunDeferredOffloadFailureScenario(bool capacity_limit) {
@@ -575,7 +705,7 @@ class FileStorageTest : public ::testing::Test {
                 ASSERT_TRUE(backend->BatchLoad(read));
                 EXPECT_EQ(actual, values[i]);
             }
-            auto query = client->Query(keys[i]);
+            auto query = client->QueryReadOnly(keys[i]);
             ASSERT_TRUE(query.has_value());
             size_t disk_replicas = 0;
             for (const auto& replica : query->replicas) {
@@ -1331,6 +1461,10 @@ TEST_F(FileStorageTest, SkippedOffloadWriteFailureReleasesAllSourceTasks) {
     RunSkippedOffloadScenario(1, true);
 }
 
+TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
+    RunOffloadLeaseScenario();
+}
+
 TEST_F(FileStorageTest, IsEnableOffloading) {
     std::unordered_map<std::string, std::string> all_object;
     std::vector<std::string> keys;
@@ -1567,6 +1701,29 @@ TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_deduplicates_carryover) {
     EXPECT_EQ(GetUngroupedOffloadingObjectsSize(fileStorage), 0);
 }
 
+TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_flushes_replayed_tail) {
+    std::unordered_map<std::string, int64_t> offloading_objects;
+    offloading_objects.emplace("tail-0", 1);
+    offloading_objects.emplace("tail-1", 1);
+
+    std::vector<std::vector<std::string>> buckets_keys;
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "10");
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    ASSERT_TRUE(FileStorageGroupOffloadingKeysByBucket(
+        fileStorage, offloading_objects, buckets_keys));
+    ASSERT_TRUE(buckets_keys.empty());
+    ASSERT_EQ(GetUngroupedOffloadingObjectsSize(fileStorage), 2);
+
+    ASSERT_TRUE(FileStorageGroupOffloadingKeysByBucket(
+        fileStorage, offloading_objects, buckets_keys));
+    ASSERT_EQ(buckets_keys.size(), 1);
+    EXPECT_EQ(buckets_keys.front().size(), 2);
+    EXPECT_EQ(GetUngroupedOffloadingObjectsSize(fileStorage), 0);
+}
+
 TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_bucket_size_limit) {
     std::unordered_map<std::string, int64_t> offloading_objects;
     for (size_t i = 0; i < 35; i++) {
@@ -1644,6 +1801,10 @@ TEST_F(FileStorageTest,
     }
     ASSERT_TRUE(FileStorageGroupOffloadingKeysByBucket(
         fileStorage, offloading_objects, buckets_keys));
+}
+
+TEST_F(FileStorageTest, EmptyHeartbeatFlushesDeferredTail) {
+    RunDeferredHeartbeatTailScenario();
 }
 
 TEST_F(FileStorageTest, OffloadObjects_capacity_limit_releases_deferred_tasks) {

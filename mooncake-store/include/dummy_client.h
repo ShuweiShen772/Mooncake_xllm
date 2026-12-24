@@ -18,6 +18,10 @@
 
 namespace mooncake {
 
+namespace test {
+class PrefetchTeardownTest;
+}
+
 class DummyClient : public PyClient {
    public:
     DummyClient();
@@ -181,9 +185,8 @@ class DummyClient : public PyClient {
 
     int isExist(const std::string &key);
 
-    // ExistOptions variants: prefetch runs on the real client holding the
-    // SSD tier; the dummy shim only forwards existence checks, so the
-    // options are accepted but ignored (with a log) here.
+    // Forward prefetch options to the real client using additive RPCs;
+    // older servers fall back to the legacy existence checks.
     int isExist(const std::string &key, const ExistOptions &options) override;
     std::vector<int> batchIsExist(const std::vector<std::string> &keys,
                                   const ExistOptions &options) override;
@@ -223,6 +226,8 @@ class DummyClient : public PyClient {
     std::optional<BufferHandle> allocate_client_buffer(size_t size) override;
 
    private:
+    friend class test::PrefetchTeardownTest;
+
     struct PreparedBuffer {
         void *original = nullptr;
         void *dummy = nullptr;

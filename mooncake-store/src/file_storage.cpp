@@ -520,7 +520,7 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
 
 tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     const std::vector<OffloadTaskItem>& offloading_objects) {
-    if (offloading_objects.empty()) {
+    if (offloading_objects.empty() && deferred_task_by_storage_key_.empty()) {
         return {};
     }
     std::unordered_map<std::string, int64_t> storage_object_sizes;
@@ -561,6 +561,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                     << storage_key;
             continue;
         }
+        storage_object_sizes.emplace(storage_key, task.size);
         task_by_storage_key.emplace(storage_key, task);
     }
 
@@ -1056,7 +1057,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Generic removal reclaims files through metadata-checked eviction, not a
     // backend-wide wipe that could remove managed objects or another tenant.
     // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
-    if (!offloading_objects.empty()) {
+    if (!offloading_objects.empty() || !deferred_task_by_storage_key_.empty()) {
         auto offload_result = OffloadObjects(offloading_objects);
         if (!offload_result) {
             LOG(ERROR) << "Failed to persist objects with error: "
@@ -1607,7 +1608,9 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
 tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
-    auto batched_query_results = client_->BatchQuery(keys, tenant_id);
+    // The offload task's refcount already pins the source replica; a read
+    // lease would keep the object unevictable for a full TTL after offload.
+    auto batched_query_results = client_->BatchQueryReadOnly(keys, tenant_id);
     if (batched_query_results.empty()) {
         return {};
     }
