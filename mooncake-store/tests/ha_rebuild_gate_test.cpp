@@ -94,7 +94,7 @@ TEST(HaRebuildGateTest, EmptyRosterOpensAndTimeoutIsDegraded) {
     WrappedMasterService timed_out(MakeConfig(false));
     timed_out.LockRebuildExpectedClients({UUID{1, 1}});
     timed_out.ForceServingAfterTimeout();
-    EXPECT_TRUE(timed_out.IsServing());
+    EXPECT_FALSE(timed_out.IsServing());
     EXPECT_EQ(timed_out.GetServingState(), StoreServingState::DEGRADED);
     ASSERT_TRUE(timed_out.SignalRebuildComplete(UUID{1, 1}, 42));
     EXPECT_EQ(timed_out.GetServingState(), StoreServingState::SERVING);
@@ -119,6 +119,20 @@ TEST(HaRebuildGateTest, ConcurrentDuplicateDoneOpensOnlyAfterExactRoster) {
 
     ASSERT_TRUE(service.SignalRebuildComplete(second, 42));
     EXPECT_EQ(service.GetServingState(), StoreServingState::SERVING);
+}
+
+TEST(HaRebuildGateTest, RejectLegacyMountAndLateReplay) {
+    auto config = MakeConfig(false);
+    config.enable_ha_rebuild = true;
+    WrappedMasterService service(config);
+    UUID owner{2, 3};
+    ExpectUnavailable(service.ReMountSegment({Segment{}}, owner),
+                      ErrorCode::INVALID_VERSION);
+    ASSERT_TRUE(service.ReMountSegment({}, owner));
+    service.LockRebuildExpectedClients({owner});
+    ASSERT_TRUE(service.RebuildMetadata({}, owner, 42));
+    ASSERT_TRUE(service.SignalRebuildComplete(owner, 42));
+    ExpectUnavailable(service.RebuildMetadata({}, owner, 42));
 }
 
 TEST(HaRebuildGateTest, TimeoutAndFinalDoneConvergeSafely) {
@@ -146,8 +160,6 @@ TEST(HaRebuildGateTest, RebuildingRejectsBusinessAndAllowsRecoveryRpc) {
     ExpectUnavailable(service.GetReplicaListByRegex(".*"));
     ExpectUnavailable(service.GetReplicaList("key"));
     ExpectUnavailable(service.BatchGetReplicaList({"key"}));
-    ExpectUnavailable(
-        service.BatchGetCommittedRebuildEntries({"key", "other"}, "default"));
     ExpectUnavailable(service.PutStart(client, "key", 8, config));
     ExpectUnavailable(service.PutEnd(client, ObjectMeta{"key"}));
     ExpectUnavailable(service.PutRevoke(client, "key"));

@@ -49,12 +49,10 @@ DEFINE_int32(
     "window ms to collect client ReMount before locking N; "
     "<=0 => built-in default 7000 when gate enabled");
 
-// Maximum time to keep the store closed after promotion. On expiry, open in
-// degraded mode even if some clients never report completion, preventing a
-// failed client from blocking the entire cluster indefinitely.
+// A timeout is diagnostic. It cannot establish a safe replay boundary.
 DEFINE_int32(rebuild_force_serve_timeout_ms, 120000,
-             "HA: hard upper bound; force store service open this long after "
-             "promotion even if not all clients signaled rebuild-complete");
+             "HA: mark incomplete recovery degraded after this interval. "
+             "Store remains closed until the expected clients finish.");
 
 namespace mooncake {
 namespace ha {
